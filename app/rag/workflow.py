@@ -1,203 +1,333 @@
-import logging
+
+from pathlib import Path
 from typing import Literal
-from langchain_openai import ChatOpenAI
-from langchain_tavily import TavilySearch
+
+from langchain_ollama import ChatOllama
 from langgraph.graph import StateGraph, START, END
-from app.core.config import get_settings
-from app.rag.state import AgentState, RouteDecision, EvidenceGrade
+
+from app.rag.state import AgentState, RouteDecision
 from app.rag.vectorstore import get_retriever
 
-logger = logging.getLogger(__name__)
-settings = get_settings()
 
 _llm = None
-_web_search = None
 
+
+# Connect to the locally running Ollama model
 def llm():
     global _llm
+
     if _llm is None:
-        if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is missing")
-        _llm = ChatOpenAI(
-            model=settings.openai_model,
+        _llm = ChatOllama(
+            model="phi3:mini",
             temperature=0,
-            api_key=settings.openai_api_key,
+            base_url="http://localhost:11434"
         )
+
     return _llm
 
-def web_search_tool():
-    global _web_search
-    if _web_search is None:
-        if not settings.tavily_api_key:
-            raise RuntimeError("TAVILY_API_KEY is missing")
-        _web_search = TavilySearch(
-            tavily_api_key=settings.tavily_api_key,
-            max_results=5,
-            topic="general",
-            include_answer=True,
-            include_raw_content=False,
-        )
-    return _web_search
 
+# Add messages to the workflow trace
 def add_trace(state: AgentState, message: str):
     return [*state.get("trace", []), message]
 
+
+# Step 1: Decide whether the question needs company knowledge
+
+# Step 1: Decide whether the question needs company knowledge
 def route_question(state: AgentState):
-    router = llm().with_structured_output(RouteDecision, method="json_mode")
-    decision = router.invoke(f"""
-You route messages for an enterprise IT support assistant.
-Use kb for questions about company IT policies, VPN, password reset, MFA, laptop setup,
-software access, security, email, devices, troubleshooting, or technology support.
-Use direct only for greetings, thanks, or casual chat that needs no company knowledge.
-Question: {state['question']}
-Return valid JSON like {{"route":"kb"}}.
-""")
-    return {"source_used": decision.route, "trace": add_trace(state, f"Router → {decision.route.upper()}")}
 
-def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answer"]:
-    return "retrieve_kb" if state["source_used"] == "kb" else "direct_answer"
+    question = state["question"].lower()
 
-def retrieve_kb(state: AgentState):
-    docs = get_retriever().invoke(state["current_query"])
-    return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
+    # Common company IT support keywords
+    kb_keywords = [
+        "vpn",
+        "password",
+        "reset",
+        "mfa",
+        "multi-factor",
+        "authentication",
+        "laptop",
+        "stolen",
+        "lost",
+        "missing device",
+        "software installation",
+        "software portal",
+        "company policy",
+        "security",
+        "firewall",
+        "email",
+        "it support",
+        "service desk",
+        "company device",
+        "company computer",
+        "hardware",
+        "troubleshooting"
+    ]
 
-def grade_kb(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
-    context = "\n\n".join(f"Source: {d.metadata.get('source','unknown')}\n{d.page_content}" for d in state["kb_docs"])
-    grade = grader.invoke(f"""
-You grade evidence for an enterprise IT support assistant.
-Question: {state['question']}
-Private company KB evidence:\n{context}
-Return good only if the evidence is sufficient to answer confidently and specifically.
-Otherwise return weak. JSON: {{"grade":"good"}} or {{"grade":"weak"}}.
-""")
-    return {"kb_grade": grade.grade, "trace": add_trace(state, f"KB evidence grade → {grade.grade.upper()}")}
+    # First check: Detect common IT support questions
+    if any(keyword in question for keyword in kb_keywords):
 
-def after_kb(state: AgentState) -> Literal["generate_from_kb", "search_web"]:
-    return "generate_from_kb" if state["kb_grade"] == "good" else "search_web"
+        decision_route = "kb"
 
-def search_web(state: AgentState):
-    result = web_search_tool().invoke({"query": state["current_query"]})
-    lines, citations = [], []
-    if isinstance(result, dict):
-        if result.get("answer"):
-            lines.append("Search answer: " + result["answer"])
-        for item in result.get("results", []):
-            title, url, content = item.get("title", ""), item.get("url", ""), item.get("content", "")
-            lines.append(f"Title: {title}\nURL: {url}\nContent: {content}")
-            citations.append({"title": title or url, "url": url, "type": "web"})
     else:
-        lines.append(str(result))
+
+        # Second check: Use Phi-3 for other questions
+        router = llm().with_structured_output(
+            RouteDecision,
+            method="json_schema"
+        )
+
+        decision = router.invoke(f"""
+You are an enterprise IT support question router.
+
+Choose kb for questions requiring company IT knowledge,
+company procedures, policies, or technical support.
+
+Choose direct ONLY for greetings, thanks,
+and casual conversation that does not require company knowledge.
+
+Question: {state['question']}
+
+Return the correct route.
+""")
+
+        decision_route = decision.route
+
     return {
-        "web_results": "\n\n".join(lines),
-        "citations": citations,
-        "source_used": "web",
-        "trace": add_trace(state, "Web fallback → Tavily search"),
+        "source_used": decision_route,
+        "trace": add_trace(
+            state,
+            f"Router -> {decision_route.upper()}"
+        )
     }
 
-def grade_web(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
-    grade = grader.invoke(f"""
-Question: {state['question']}
-Web evidence:\n{state['web_results']}
-Return good if the evidence is sufficient and directly relevant; otherwise weak.
-Return valid JSON like {{"grade":"good"}}.
-""")
-    return {"web_grade": grade.grade, "trace": add_trace(state, f"Web evidence grade → {grade.grade.upper()}")}
+# Decide the next step after routing
+def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answer"]:
 
-def after_web(state: AgentState) -> Literal["generate_from_web", "rewrite_query", "insufficient"]:
-    if state["web_grade"] == "good":
-        return "generate_from_web"
-    if state["retry_count"] < settings.max_retries:
-        return "rewrite_query"
+    if state["source_used"] == "kb":
+        return "retrieve_kb"
+
+    return "direct_answer"
+
+
+# Step 2: Retrieve relevant documents from local ChromaDB
+def retrieve_kb(state: AgentState):
+
+    docs = get_retriever().invoke(state["current_query"])
+
+    return {
+        "kb_docs": docs,
+        "trace": add_trace(
+            state,
+            f"Local KB retrieval -> {len(docs)} chunks"
+        )
+    }
+
+
+# Decide whether retrieved documents are available
+def after_retrieve(state: AgentState) -> Literal["generate_from_kb", "insufficient"]:
+
+    if state["kb_docs"]:
+        return "generate_from_kb"
+
     return "insufficient"
 
-def rewrite_query(state: AgentState):
-    rewritten = llm().invoke(f"""
-Rewrite this IT support question for better private knowledge retrieval and vendor web search.
-Preserve intent, add useful technical keywords, do not answer, return only the query.
-Question: {state['question']}
-""").content.strip()
-    return {
-        "current_query": rewritten,
-        "retry_count": state["retry_count"] + 1,
-        "trace": add_trace(state, f"Query rewrite → {rewritten}"),
-    }
 
+
+# Step 3: Generate answer using local LLM and company documents
 def generate_from_kb(state: AgentState):
-    context = "\n\n".join(f"[Source: {d.metadata.get('source','unknown')}]\n{d.page_content}" for d in state["kb_docs"])
-    answer = llm().invoke(f"""
-You are an enterprise IT support copilot. Answer ONLY from the private company KB below.
-Be concise, actionable, and safe. If steps are present, present them clearly.
-Do not invent policy details. Mention that the answer is based on the company's private knowledge base.
-Question: {state['question']}\n\nPrivate KB:\n{context}
-""").content
+
+    context = "\n\n".join(
+        f"[Source: {d.metadata.get('source', 'unknown')}]\n{d.page_content}"
+        for d in state["kb_docs"]
+    )
+
+    prompt = f"""
+You are an enterprise IT support assistant.
+
+Your task is to answer ONLY the user's current question.
+
+STRICT INSTRUCTIONS:
+1. Answer only the question written under USER QUESTION.
+2. Use only the supplied COMPANY KNOWLEDGE BASE.
+3. Do not answer other questions or discuss unrelated topics.
+4. Do not create additional questions.
+5. Do not repeat the company knowledge base.
+6. Do not invent information.
+7. Give a short, clear, numbered answer when appropriate.
+8. If information is missing, clearly say so.
+
+USER QUESTION:
+{state['question']}
+
+COMPANY KNOWLEDGE BASE:
+{context}
+
+FINAL ANSWER:
+"""
+
+    answer = llm().invoke(prompt).content.strip()
+
     citations = []
     seen = set()
-    for d in state["kb_docs"]:
-        src = d.metadata.get("source", "Private KB")
-        if src not in seen:
-            seen.add(src)
-            citations.append({"title": src.split("/")[-1], "url": "", "type": "private_kb"})
-    return {"answer": answer, "source_used": "private_kb", "citations": citations, "trace": add_trace(state, "Answer generation → PRIVATE KB")}
 
-def generate_from_web(state: AgentState):
-    answer = llm().invoke(f"""
-You are an enterprise IT support copilot. The private company KB was insufficient.
-Answer ONLY from the web evidence below. Clearly say this is external web information and may need IT validation before changing company-managed systems.
-Question: {state['question']}\n\nWeb evidence:\n{state['web_results']}
-""").content
-    return {"answer": answer, "source_used": "web_search", "trace": add_trace(state, "Answer generation → WEB SEARCH")}
+    for doc in state["kb_docs"]:
+        source = doc.metadata.get("source", "Private KB")
 
-def direct_answer(state: AgentState):
-    answer = llm().invoke(f"Respond briefly and naturally to: {state['question']}").content
-    return {"answer": answer, "source_used": "direct", "trace": add_trace(state, "Direct response → no retrieval")}
+        if source not in seen:
+            seen.add(source)
 
-def insufficient(state: AgentState):
+            citations.append({
+                "title": Path(source).name,
+                "url": "",
+                "type": "private_kb"
+            })
+
     return {
-        "answer": "I couldn't find enough reliable evidence in the company knowledge base or external search to answer confidently. Please contact the IT help desk or provide more details.",
-        "source_used": "insufficient_evidence",
-        "trace": add_trace(state, "Stopped → insufficient reliable evidence"),
+        "answer": answer,
+        "source_used": "private_kb",
+        "citations": citations,
+        "trace": add_trace(
+            state,
+            "Answer generation -> PRIVATE KB using Ollama"
+        )
     }
 
-def build_graph():
-    graph = StateGraph(AgentState)
-    for name, fn in {
-        "route_question": route_question,
-        "retrieve_kb": retrieve_kb,
-        "grade_kb": grade_kb,
-        "search_web": search_web,
-        "grade_web": grade_web,
-        "rewrite_query": rewrite_query,
-        "generate_from_kb": generate_from_kb,
-        "generate_from_web": generate_from_web,
-        "direct_answer": direct_answer,
-        "insufficient": insufficient,
-    }.items():
-        graph.add_node(name, fn)
 
+
+# Step 4: Handle greetings and general conversation
+def direct_answer(state: AgentState):
+
+    question = state["question"].lower()
+
+    # Detect questions requiring live or real-time information
+    live_keywords = [
+        "today",
+        "currently",
+        "right now",
+        "latest",
+        "live",
+        "at the moment",
+        "this week"
+    ]
+
+    live_topics = [
+        "weather",
+        "news",
+        "stock price",
+        "share price",
+        "traffic",
+        "current temperature",
+        "sports score"
+    ]
+
+    needs_live_data = (
+        any(word in question for word in live_keywords)
+        and any(topic in question for topic in live_topics)
+    )
+
+    if needs_live_data:
+        answer = (
+            "I don't have access to live or real-time information. "
+            "Please check a reliable live information source "
+            "for the latest updates."
+        )
+
+        trace_message = "Direct response -> Live information unavailable"
+
+    else:
+        answer = llm().invoke(f"""
+You are a helpful AI assistant.
+
+Respond naturally and briefly to the user's message.
+
+Instructions:
+- Do not invent facts.
+- If you are uncertain, clearly mention it.
+- Never pretend to have access to live information.
+- Do not claim that you checked external websites or databases.
+
+User message:
+{state['question']}
+""").content.strip()
+
+        trace_message = "Direct response -> Ollama"
+
+    return {
+        "answer": answer,
+        "source_used": "direct",
+        "trace": add_trace(
+            state,
+            trace_message
+        )
+    }
+
+# Step 5: Respond when no documents are retrieved
+def insufficient(state: AgentState):
+
+    return {
+        "answer": (
+            "I couldn't find enough information in the "
+            "company knowledge base. "
+            "Please contact the IT help desk or provide more details."
+        ),
+        "source_used": "insufficient_evidence",
+        "trace": add_trace(
+            state,
+            "Stopped -> no documents retrieved from local KB"
+        )
+    }
+
+
+# Build the LangGraph workflow
+def build_graph():
+
+    graph = StateGraph(AgentState)
+
+    graph.add_node("route_question", route_question)
+    graph.add_node("retrieve_kb", retrieve_kb)
+    graph.add_node("generate_from_kb", generate_from_kb)
+    graph.add_node("direct_answer", direct_answer)
+    graph.add_node("insufficient", insufficient)
+
+    # Starting point
     graph.add_edge(START, "route_question")
-    graph.add_conditional_edges("route_question", route_after_router, {
-        "retrieve_kb": "retrieve_kb", "direct_answer": "direct_answer"
-    })
-    graph.add_edge("retrieve_kb", "grade_kb")
-    graph.add_conditional_edges("grade_kb", after_kb, {
-        "generate_from_kb": "generate_from_kb", "search_web": "search_web"
-    })
-    graph.add_edge("search_web", "grade_web")
-    graph.add_conditional_edges("grade_web", after_web, {
-        "generate_from_web": "generate_from_web", "rewrite_query": "rewrite_query", "insufficient": "insufficient"
-    })
-    graph.add_edge("rewrite_query", "retrieve_kb")
+
+    # Route the question
+    graph.add_conditional_edges(
+        "route_question",
+        route_after_router,
+        {
+            "retrieve_kb": "retrieve_kb",
+            "direct_answer": "direct_answer"
+        }
+    )
+
+    # Check whether documents were retrieved
+    graph.add_conditional_edges(
+        "retrieve_kb",
+        after_retrieve,
+        {
+            "generate_from_kb": "generate_from_kb",
+            "insufficient": "insufficient"
+        }
+    )
+
+    # End points
     graph.add_edge("generate_from_kb", END)
-    graph.add_edge("generate_from_web", END)
     graph.add_edge("direct_answer", END)
     graph.add_edge("insufficient", END)
+
     return graph.compile()
 
+
+# Compile the agent workflow
 agent_graph = build_graph()
 
+
+# Main function called by the application
 def ask(question: str):
+
     initial: AgentState = {
         "question": question,
         "current_query": question,
@@ -209,6 +339,7 @@ def ask(question: str):
         "source_used": "",
         "retry_count": 0,
         "trace": [],
-        "citations": [],
+        "citations": []
     }
+
     return agent_graph.invoke(initial)
